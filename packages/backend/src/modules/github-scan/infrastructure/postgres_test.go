@@ -89,6 +89,11 @@ func TestIntegrationCreate(t *testing.T) {
 	if err != nil || again != first {
 		t.Fatalf("replay = %+v, err = %v", again, err)
 	}
+	mismatch := request()
+	mismatch.RepositoryURL = "https://github.com/acme/other"
+	if got, err := create.Execute(t.Context(), "user", mismatch); err != application.ErrIdempotencyConflict || got != (application.Result{}) {
+		t.Fatal("expected a cross-repository conflict with no scan metadata")
+	}
 	checkCounts(t, store.DB, 1)
 	other, err := create.Execute(t.Context(), "other", request())
 	if err != nil || other.ScanID == first.ScanID || other.ScanJobID == first.ScanJobID || other.CommitSHA != "def456" {
@@ -139,33 +144,45 @@ type barrierStore struct {
 	release chan struct{}
 }
 
-func (s barrierStore) Find(ctx context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (application.Result, bool, error) {
+func (s barrierStore) Find(ctx context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (application.StoredScan, bool, error) {
 	result, found, err := s.Postgres.Find(ctx, owner, key)
 	s.ready <- struct{}{}
 	select {
 	case <-s.release:
 		return result, found, err
 	case <-ctx.Done():
-		return application.Result{}, false, ctx.Err()
+		return application.StoredScan{}, false, ctx.Err()
 	}
 }
 
 func TestConcurrentCreation(t *testing.T) {
+	t.Run("same repository", func(t *testing.T) { testConcurrentCreation(t, false) })
+	t.Run("different repositories", func(t *testing.T) { testConcurrentCreation(t, true) })
+}
+
+func testConcurrentCreation(t *testing.T, mixed bool) {
 	const n = 16
 	store := barrierStore{testStore(t), make(chan struct{}, n), make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	type outcome struct {
+		repo   string
 		result application.Result
 		err    error
 	}
 	results := make(chan outcome, n)
 	for i := range n {
 		go func() {
+			in := request()
+			repo := "demo"
+			if mixed && i%2 == 1 {
+				repo = "other"
+				in.RepositoryURL = "https://github.com/acme/other"
+			}
 			sha := []string{"abc123", "def456"}[i%2]
 			create := application.CreateGithubScan{GitHub: fakeGitHub(200, 200, sha), Store: store}
-			got, err := create.Execute(ctx, "user", request())
-			results <- outcome{got, err}
+			got, err := create.Execute(ctx, "user", in)
+			results <- outcome{repo, got, err}
 		}()
 	}
 	for range n {
@@ -176,19 +193,25 @@ func TestConcurrentCreation(t *testing.T) {
 		}
 	}
 	close(store.release)
-	var first application.Result
-	for i := range n {
-		got := <-results
-		if i == 0 {
-			first = got.result
-		}
-		if got.err != nil || first != got.result || got.result.ScanID == "" || got.result.ScanJobID == "" {
-			t.Errorf("caller %d: %+v, err = %v, want %+v", i, got.result, got.err, first)
-		}
+	var outcomes []outcome
+	for range n {
+		outcomes = append(outcomes, <-results)
 	}
 	checkCounts(t, store.DB, 1)
 	saved, found, err := store.Postgres.Find(ctx, "user", "key")
-	if err != nil || !found || saved != first {
-		t.Fatalf("saved = %+v, err = %v, want %+v", saved, err, first)
+	if err != nil || !found || saved.Repository.Owner != "acme" || saved.Result.ScanID == "" || saved.Result.ScanJobID == "" {
+		t.Fatalf("missing persisted scan and job, err = %v", err)
+	}
+	if saved.Repository.Name != "demo" && !(mixed && saved.Repository.Name == "other") {
+		t.Fatal("unexpected persisted repository")
+	}
+	for i, got := range outcomes {
+		if got.repo != saved.Repository.Name {
+			if got.err != application.ErrIdempotencyConflict || got.result != (application.Result{}) {
+				t.Errorf("caller %d: expected conflict with no scan metadata", i)
+			}
+		} else if got.err != nil || got.result != saved.Result {
+			t.Errorf("caller %d: expected original result, err = %v", i, got.err)
+		}
 	}
 }

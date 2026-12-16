@@ -8,12 +8,13 @@ import (
 )
 
 var (
-	ErrAccessDenied       = errors.New("repository_access_denied")
-	ErrRepositoryNotFound = errors.New("repository_not_found")
-	ErrCommitNotFound     = errors.New("commit_not_found")
-	ErrRateLimited        = errors.New("github_rate_limited")
-	ErrGitHubUnavailable  = errors.New("github_unavailable")
-	ErrPersistence        = errors.New("scan_persistence_failed")
+	ErrAccessDenied        = errors.New("repository_access_denied")
+	ErrRepositoryNotFound  = errors.New("repository_not_found")
+	ErrCommitNotFound      = errors.New("commit_not_found")
+	ErrRateLimited         = errors.New("github_rate_limited")
+	ErrGitHubUnavailable   = errors.New("github_unavailable")
+	ErrPersistence         = errors.New("scan_persistence_failed")
+	ErrIdempotencyConflict = errors.New("idempotency_key_conflict")
 )
 
 type Input struct {
@@ -41,9 +42,23 @@ type AccessibleRepository interface {
 }
 
 type Store interface {
-	Find(context.Context, domain.OwnerID, domain.IdempotencyKey) (Result, bool, error)
-	// SaveOrGet commits both records atomically or returns the concurrent winner.
+	Find(context.Context, domain.OwnerID, domain.IdempotencyKey) (StoredScan, bool, error)
+	// SaveOrGet commits both records atomically or returns a same-repository winner.
 	SaveOrGet(context.Context, domain.Scan, domain.ScanJob) (Result, error)
+}
+
+// StoredScan includes the repository binding used to authorize idempotent replays.
+type StoredScan struct {
+	Result     Result
+	Repository domain.Repository
+}
+
+// Replay only discloses metadata for the repository authorized by GitHub.
+func (s StoredScan) Replay(authorized domain.Repository) (Result, error) {
+	if !authorized.SameRepository(s.Repository) {
+		return Result{}, ErrIdempotencyConflict
+	}
+	return s.Result, nil
 }
 
 type CreateGithubScan struct {
@@ -73,12 +88,12 @@ func (c CreateGithubScan) Execute(ctx context.Context, owner domain.OwnerID, in 
 		return Result{}, ErrGitHubUnavailable
 	}
 
-	result, found, err := c.Store.Find(ctx, owner, in.IdempotencyKey)
+	stored, found, err := c.Store.Find(ctx, owner, in.IdempotencyKey)
 	if err != nil {
 		return Result{}, ErrPersistence
 	}
 	if found {
-		return result, nil
+		return stored.Replay(repo)
 	}
 
 	target := domain.GitHubScanTarget{Repository: repo, CommitSHA: sha}
@@ -86,8 +101,11 @@ func (c CreateGithubScan) Execute(ctx context.Context, owner domain.OwnerID, in 
 	if err != nil {
 		return Result{}, err
 	}
-	result, err = c.Store.SaveOrGet(ctx, scan, job)
+	result, err := c.Store.SaveOrGet(ctx, scan, job)
 	if err != nil {
+		if errors.Is(err, ErrIdempotencyConflict) {
+			return Result{}, ErrIdempotencyConflict
+		}
 		return Result{}, ErrPersistence
 	}
 	return result, nil

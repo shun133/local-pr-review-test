@@ -14,7 +14,7 @@ type fake struct {
 	calls                                   []string
 	accessErr, resolveErr, findErr, saveErr error
 	sha                                     domain.CommitSHA
-	saved                                   Result
+	saved                                   StoredScan
 }
 
 func (f *fake) CheckRepositoryAccess(_ context.Context, owner domain.OwnerID, cred domain.CredentialID, repo domain.Repository) (AccessibleRepository, error) {
@@ -27,9 +27,9 @@ func (f *fake) ResolveCommit(_ context.Context, ref string) (domain.CommitSHA, e
 	return f.sha, f.resolveErr
 }
 
-func (f *fake) Find(_ context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (Result, bool, error) {
+func (f *fake) Find(_ context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (StoredScan, bool, error) {
 	f.calls = append(f.calls, fmt.Sprintf("find(%s,%s)", owner, key))
-	return f.saved, f.saved.ScanID != "", f.findErr
+	return f.saved, f.saved.Result.ScanID != "", f.findErr
 }
 
 func (f *fake) SaveOrGet(_ context.Context, scan domain.Scan, job domain.ScanJob) (Result, error) {
@@ -37,8 +37,11 @@ func (f *fake) SaveOrGet(_ context.Context, scan domain.Scan, job domain.ScanJob
 	if f.saveErr != nil {
 		return Result{}, f.saveErr
 	}
-	f.saved = Result{ScanID: scan.ID(), ScanJobID: job.ID(), Status: scan.Status(), CommitSHA: scan.Target().CommitSHA}
-	return f.saved, nil
+	f.saved = StoredScan{
+		Result:     Result{ScanID: scan.ID(), ScanJobID: job.ID(), Status: scan.Status(), CommitSHA: scan.Target().CommitSHA},
+		Repository: scan.Target().Repository,
+	}
+	return f.saved.Result, nil
 }
 
 func input() Input {
@@ -69,6 +72,31 @@ func TestCreateAndReplay(t *testing.T) {
 	}
 }
 
+func TestReplayRequiresSameRepository(t *testing.T) {
+	f := &fake{sha: "abc123"}
+	create := CreateGithubScan{GitHub: f, Store: f}
+	first, err := create.Execute(t.Context(), "user", input())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"acme/other", "other/demo"} {
+		in := input()
+		in.RepositoryURL = "https://github.com/" + path
+		got, err := create.Execute(t.Context(), "user", in)
+		if err != ErrIdempotencyConflict || got != (Result{}) {
+			t.Fatal("expected a cross-repository conflict with no scan metadata")
+		}
+	}
+	in := input()
+	in.RepositoryURL = "https://github.com/ACME/Demo.git"
+	in.Ref = "release"
+	f.sha = "def456"
+	got, err := create.Execute(t.Context(), "user", in)
+	if err != nil || got != first {
+		t.Fatalf("same repository should replay the original scan, err = %v", err)
+	}
+}
+
 func TestFailureBoundaries(t *testing.T) {
 	private := errors.New("private upstream details")
 	for _, tc := range []struct {
@@ -85,6 +113,7 @@ func TestFailureBoundaries(t *testing.T) {
 		{"rate limit", fake{resolveErr: ErrRateLimited}, ErrRateLimited, resolve},
 		{"find", fake{sha: "abc123", findErr: private}, ErrPersistence, find},
 		{"save", fake{sha: "abc123", saveErr: private}, ErrPersistence, find + " save"},
+		{"concurrent conflict", fake{sha: "abc123", saveErr: fmt.Errorf("%w: %v", ErrIdempotencyConflict, private)}, ErrIdempotencyConflict, find + " save"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &tc.f

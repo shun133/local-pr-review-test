@@ -26,8 +26,8 @@ func fakeGitHub(access, commit int, sha string) GitHub {
 				return nil, application.ErrGitHubUnavailable
 			}
 			switch req.URL.EscapedPath() {
-			case "/repos/acme/demo":
-			case "/repos/acme/demo/commits/feature%2Fdemo":
+			case "/repos/acme/demo", "/repos/acme/other":
+			case "/repos/acme/demo/commits/feature%2Fdemo", "/repos/acme/other/commits/feature%2Fdemo":
 				code, body = commit, `{"sha":"`+sha+`"}`
 			default:
 				return nil, application.ErrGitHubUnavailable
@@ -71,6 +71,11 @@ func TestAccessChecks(t *testing.T) {
 		body   string
 		want   error
 	}{
+		{"explicit pull permission", 200, nil, `{"permissions":{"pull":true}}`, nil},
+		{"missing permissions", 200, nil, `{}`, application.ErrAccessDenied},
+		{"null permissions", 200, nil, `{"permissions":null}`, application.ErrAccessDenied},
+		{"missing pull", 200, nil, `{"permissions":{"push":true}}`, application.ErrAccessDenied},
+		{"null pull", 200, nil, `{"permissions":{"pull":null}}`, application.ErrAccessDenied},
 		{"no pull permission", 200, nil, `{"permissions":{"pull":false}}`, application.ErrAccessDenied},
 		{"invalid response", 200, nil, "invalid", application.ErrGitHubUnavailable},
 		{"rate limit", 403, http.Header{"Retry-After": {"10"}}, "", application.ErrRateLimited},
@@ -84,8 +89,8 @@ func TestAccessChecks(t *testing.T) {
 					return &http.Response{StatusCode: tc.status, Header: tc.header, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 				}), nil
 			}}
-			_, err := github.CheckRepositoryAccess(t.Context(), "user", "cred", domain.Repository{Owner: "acme", Name: "demo"})
-			if err != tc.want || calls != 1 {
+			client, err := github.CheckRepositoryAccess(t.Context(), "user", "cred", domain.Repository{Owner: "acme", Name: "demo"})
+			if err != tc.want || calls != 1 || (client == nil) != (tc.want != nil) {
 				t.Fatalf("got %v in %d calls, want %v in one call", err, calls, tc.want)
 			}
 		})

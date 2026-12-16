@@ -28,6 +28,12 @@ type Repository struct {
 	Ref   string
 }
 
+// SameRepository compares GitHub repository identity while ignoring the ref.
+// GitHub owner and repository names are case-insensitive.
+func (r Repository) SameRepository(other Repository) bool {
+	return strings.EqualFold(r.Owner, other.Owner) && strings.EqualFold(r.Name, other.Name)
+}
+
 func ParseRepository(rawURL, ref string) (Repository, error) {
 	m := repositoryURL.FindStringSubmatch(rawURL)
 	if m == nil || ref == "" || strings.IndexFunc(ref, unicode.IsSpace) >= 0 ||

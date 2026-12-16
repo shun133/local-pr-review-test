@@ -53,7 +53,7 @@ func (g GitHub) CheckRepositoryAccess(ctx context.Context, owner domain.OwnerID,
 	if err := json.NewDecoder(body).Decode(&info); err != nil {
 		return nil, application.ErrGitHubUnavailable
 	}
-	if info.Permissions != nil && info.Permissions.Pull != nil && !*info.Permissions.Pull {
+	if info.Permissions == nil || info.Permissions.Pull == nil || !*info.Permissions.Pull {
 		return nil, application.ErrAccessDenied
 	}
 	return r, nil

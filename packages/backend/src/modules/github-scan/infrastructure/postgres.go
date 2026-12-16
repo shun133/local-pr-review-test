@@ -17,25 +17,28 @@ type rowQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func (p Postgres) Find(ctx context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (application.Result, bool, error) {
+func (p Postgres) Find(ctx context.Context, owner domain.OwnerID, key domain.IdempotencyKey) (application.StoredScan, bool, error) {
 	return find(ctx, p.DB, owner, key)
 }
 
-func find(ctx context.Context, q rowQuerier, owner domain.OwnerID, key domain.IdempotencyKey) (application.Result, bool, error) {
+func find(ctx context.Context, q rowQuerier, owner domain.OwnerID, key domain.IdempotencyKey) (application.StoredScan, bool, error) {
 	// Replay the original creation response even if a worker has since advanced the scan.
-	result := application.Result{Status: domain.Pending}
+	stored := application.StoredScan{Result: application.Result{Status: domain.Pending}}
 	err := q.QueryRowContext(ctx, `
-		SELECT s.id, j.id, s.commit_sha FROM scans s
+		SELECT s.id, j.id, s.commit_sha, s.repository_owner, s.repository_name, s.ref FROM scans s
 		JOIN scan_jobs j ON j.scan_id = s.id AND j.job_type = $3
 		WHERE s.owner_id = $1 AND s.idempotency_key = $2`,
-		owner, key, domain.GitHubJob).Scan(&result.ScanID, &result.ScanJobID, &result.CommitSHA)
+		owner, key, domain.GitHubJob).Scan(
+		&stored.Result.ScanID, &stored.Result.ScanJobID, &stored.Result.CommitSHA,
+		&stored.Repository.Owner, &stored.Repository.Name, &stored.Repository.Ref,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return application.Result{}, false, nil
+		return application.StoredScan{}, false, nil
 	}
 	if err != nil {
-		return application.Result{}, false, application.ErrPersistence
+		return application.StoredScan{}, false, application.ErrPersistence
 	}
-	return result, true, nil
+	return stored, true, nil
 }
 
 func (p Postgres) SaveOrGet(ctx context.Context, scan domain.Scan, job domain.ScanJob) (application.Result, error) {
@@ -59,11 +62,11 @@ func (p Postgres) SaveOrGet(ctx context.Context, scan domain.Scan, job domain.Sc
 		target.Owner, target.Name, target.Ref, target.CommitSHA, scan.Status()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A separate READ COMMITTED statement sees the winner after a concurrent insert.
-		result, found, err := find(ctx, tx, scan.OwnerID(), scan.Key())
+		stored, found, err := find(ctx, tx, scan.OwnerID(), scan.Key())
 		if err != nil || !found {
 			return application.Result{}, application.ErrPersistence
 		}
-		return result, nil
+		return stored.Replay(target.Repository)
 	}
 	if err != nil {
 		return application.Result{}, application.ErrPersistence
